@@ -231,6 +231,14 @@ details[open] summary{border-bottom:1px solid var(--line)}
 
 .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%) translateY(6px);background:var(--ink);color:#fff;padding:9px 14px;border-radius:9px;font-weight:600;font-size:13px;opacity:0;transition:opacity .18s,transform .18s;pointer-events:none;z-index:9;box-shadow:0 8px 24px rgba(0,0,0,.18)}
 .toast.show{opacity:1;transform:translateX(-50%)}
+.modal{position:fixed;inset:0;background:rgba(20,18,15,.38);display:flex;align-items:flex-start;justify-content:center;z-index:15;padding:6vh 20px;overflow:auto}
+.modal[hidden]{display:none}
+.modalbox{width:100%;max-width:680px;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(0,0,0,.25);padding:20px 22px}
+.mhead{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px}
+.mhead h2{margin:0;font-size:18px;font-weight:650}
+.modalbox .sub{color:var(--muted);font-size:13px;margin:0 0 4px}
+.rltext{min-height:240px;font-size:12.5px;font-family:ui-monospace,Menlo,Consolas,monospace}
+.rlh{font-size:12.5px;font-weight:650;color:var(--muted);margin:16px 0 4px;text-transform:uppercase;letter-spacing:.04em}
 /* Login / filvælger */
 body.locked{overflow:hidden}
 .gate{position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;justify-content:center;z-index:20;padding:20px;overflow:auto}
@@ -313,6 +321,7 @@ code{background:var(--sunken);padding:2px 5px;border-radius:4px;font-size:12px;w
       <div class="search"><input id="search" placeholder="Søg i sager, navne, journalnumre, dokumenter …"></div>
       <div class="spacer"></div>
       <button class="ghost" id="toggleDetailBtn">Luk sagsfane</button>
+      <button id="rlBtn">Indsæt retsliste</button>
       <button class="primary" id="newBtn">+ Ny 112-sag</button>
     </div>
 
@@ -349,6 +358,7 @@ code{background:var(--sunken);padding:2px 5px;border-radius:4px;font-size:12px;w
 
   <aside class="detail" id="detail"></aside>
 </div>
+<div class="modal" id="rlModal" hidden><div class="modalbox"><div class="mhead"><h2>Indsæt retsliste</h2><button class="ghost small" onclick="closeRl()">Luk</button></div><div id="rlBody"></div></div></div>
 <div class="toast" id="toast"></div>
 <input type="file" id="localFileInput" accept=".xlsx" style="display:none">
 
@@ -876,12 +886,11 @@ function restoreOrApply(remote){
     confirm(`Der er ændringer fra ${fmtTime(bk.at)}, som ikke nåede at blive gemt.\n\nVil du gendanne dem? De bliver flettet sammen med den nyeste version af filen.`);
   applyDb(remote);
   if(restore){ db = mergeDb(bk.base, bk.db, remote); setDirty(true); render(); renderDetail(); flash("Dine ikke-gemte ændringer er gendannet"); }
-  runRetslister();
 }
 
-/* ---------- Retslister: retsmøder fra domstol.dk sættes ind via journalnummer ----------
-   Filen retslister.json bygges én gang i døgnet af GitHub Actions (scripts/retslister.mjs). */
-const RL = {data:null, fetchedDay:"", busy:false};
+/* ---------- Retslister: indsæt teksten fra domstol.dk eller journalisternes ekstranet ----------
+   Teksten gemmes ikke. Kun retsmøder, hvis journalnummer matcher en sag, bliver sat ind. */
+const RL_COURTS = ["Retten i Næstved", "Retten i Nykøbing Falster", "Østre Landsret"];
 const normPol = v => String(v ?? "").replace(/\D/g, "");
 const normRet = v => { const m = String(v ?? "").match(/(\d+)\s*\/\s*(\d{4})/); return m ? `${+m[1]}/${m[2]}` : ""; };
 const courtKey = s => (String(s ?? "").toLowerCase().match(/næstved|nykøbing|landsret|[a-zæøå]{4,}/g) || []).filter(w => !["retten","byret"].includes(w));
@@ -902,28 +911,61 @@ function meetingType(m){
   if(/hovedforhandling|domsmænd|nævning|bevisanke|udmålingsanke/.test(d)) return "Hovedforhandling";
   return "Retsmøde";
 }
-async function runRetslister(force=false){
-  if(RL.busy || !workbookLoaded || location.protocol === "file:") return;
-  if(!RL.data || force || RL.fetchedDay !== today()){
-    RL.busy = true;
-    try{
-      const r = await fetch("retslister.json?d=" + today(), {cache:"no-store"});
-      RL.data = r.ok ? await r.json() : null;
-    }catch(e){ RL.data = null; }
-    RL.fetchedDay = today(); RL.busy = false;
+function rlHash(s){ let h = 2166136261; for(const ch of s){ h ^= ch.codePointAt(0); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36); }
+function detectCourt(text){
+  const t = String(text);
+  for(const c of RL_COURTS) if(t.includes(c)) return c;
+  if(/Nykøbing F/i.test(t)) return "Retten i Nykøbing Falster";
+  const m = t.match(/Retten (?:i|på) [A-ZÆØÅ][a-zæøå]+(?: [A-ZÆØÅ][a-zæøå]+)?|[A-ZÆØÅ][a-zæøå]+ (?:Landsret|Byret)/);
+  return m ? m[0] : "";
+}
+/* Tolker byretternes format ("DD-MM-ÅÅÅÅ kl.HH:MM - HH:MM. Retssal N. Rettens j.nr.: …") og falder ellers
+   tilbage på en generel tolkning: hver dato med et journalnummer i nærheden bliver til et retsmøde. */
+function parseRetsliste(raw, ret){
+  const text = String(raw).replace(/\r/g, "").split("\n").map(l => l.replace(/[ \t ]+/g, " ").trim()).filter(Boolean).join("\n");
+  const iso = (d, m, y) => `${y}-${pad(m)}-${pad(d)}`, hm = (h, m) => h == null ? "" : `${pad(h)}:${m}`;
+  const POL = /\b(\d{4}-\d{5}-\d{5}-\d{2})\b/;
+  const RETNR = /\b((?:SS|BS|S)-\d+(?:\/\d{4}|-\d{2})(?:-[A-ZÆØÅ0-9]+)*|\d{1,6}\/\d{4})\b/;
+  const field = (block, label) => {
+    const m = block.match(new RegExp(label + "[ \\t]*:[ \\t]*([^\\n]*)", "i"));
+    return m ? m[1].split(/(?:^|\s)(?:Anklagemyndighed|Politiets\s+journal\s*nr\.?|Advokat|Dommer|Sagen drejer sig om|Retsmødet er)\s*:?/i)[0].trim() : "";
+  };
+  const moder = [];
+  const add = m => { m.ret = ret; m.id = rlHash(`${ret}|${normRet(m.rettensJnr) || normPol(m.politiJnr)}|${m.dato}|${m.start}`); if(!moder.some(x => x.id === m.id)) moder.push(m); };
+  const heads = [...text.matchAll(/(\d{2})-(\d{2})-(\d{4})\s*kl\.?\s*(\d{1,2})[:.](\d{2})(?:\s*-\s*(\d{1,2})[:.](\d{2}))?\.?\s*([\s\S]{0,100}?)Rettens\s+j\.?\s*nr\.?\s*:?\s*([A-ZÆØÅa-zæøå0-9\-\/]+)/g)];
+  heads.forEach((h, i) => {
+    let block = text.slice(h.index + h[0].length, i + 1 < heads.length ? heads[i + 1].index : text.length);
+    const cut = block.lastIndexOf("\nStraffesag"); if(cut > -1) block = block.slice(0, cut);
+    const before = text.slice(i ? heads[i - 1].index + heads[i - 1][0].length : 0, h.index);
+    const types = before.match(/Straffesag[^\n]*/g);
+    const pol = block.match(/Politiets\s+journal\s*nr\.?\s*:?\s*(\d{4}-\d{5}-\d{5}-\d{2})/i) || block.match(POL);
+    add({dato:iso(h[1], h[2], h[3]), start:hm(h[4], h[5]), slut:hm(h[6], h[7]), sal:h[8].replace(/^[\s.,]+|[\s.,]+$/g, ""),
+      rettensJnr:h[9].replace(/[.,;]+$/, ""), politiJnr:pol ? pol[1] : "",
+      sagstype:types ? types[types.length - 1].replace(/^Straffesag,\s*/i, "").trim() : "",
+      beskrivelse:field(block, "Sagen drejer sig om"), dommer:field(block, "Dommer")});
+  });
+  if(!moder.length){
+    for(const ch of text.split(/(?=\b\d{1,2}[-.]\d{1,2}[-.]\d{4}\b)/)){
+      const d = ch.match(/^(\d{1,2})[-.](\d{1,2})[-.](\d{4})/); if(!d) continue;
+      const pol = ch.match(POL), rn = ch.match(RETNR);
+      if(!pol && !rn) continue;
+      const t = ch.match(/\b(\d{1,2})[:.](\d{2})\b(?:\s*-\s*(\d{1,2})[:.](\d{2}))?/);
+      const sal = ch.match(/Retssal\s*([A-Za-zÆØÅæøå0-9.]+)/i);
+      const type = ch.match(/(Hovedforhandling|Mundtlig forhandling|Domsafsigelse|Grundlovsforhør|Fristforlængelse|Retsmøde)[^\n]{0,60}/i);
+      const desc = ch.match(/Sagen drejer sig om\s*:\s*([^\n]*)/i);
+      add({dato:iso(d[1], d[2], d[3]), start:t ? hm(t[1], t[2]) : "", slut:t && t[3] ? hm(t[3], t[4]) : "", sal:sal ? "Retssal " + sal[1] : "",
+        rettensJnr:rn ? rn[1] : "", politiJnr:pol ? pol[1] : "", sagstype:type ? type[0].trim() : "", beskrivelse:desc ? desc[1].trim() : "", dommer:""});
+    }
   }
-  rlStatus();
-  if(RL.data) syncRetslister(RL.data);
+  const per = text.match(/perioden\s+(\d{2})\.(\d{2})\.(\d{4})\s*-\s*(\d{2})\.(\d{2})\.(\d{4})/i);
+  const ds = moder.map(m => m.dato).sort();
+  const fra = per ? iso(per[1], per[2], per[3]) : ds[0], til = per ? iso(per[4], per[5], per[6]) : ds[ds.length - 1];
+  const kilde = /Her kan du se retslisten|Retsmødet er offentligt/i.test(text) ? "domstol.dk" : "ekstranet";
+  return {moder, kilde, perioder: fra ? [{ret, fra, til}] : []};
 }
-function rlStatus(){
-  const el = $("rlState"); if(!el) return;
-  if(!RL.data){ el.innerHTML = ""; return; }
-  const bad = (RL.data.status || []).filter(x => x.fejl);
-  el.innerHTML = `Retslister hentet ${esc(fmtTime(RL.data.genereret))}${bad.length ? `<br><span class="unsaved">${bad.map(x => esc(x.ret)).join(", ")} kunne ikke læses</span>` : ""}`;
-}
-function syncRetslister(data){
+/* Finder (og indsætter, hvis apply) retsmøder, der matcher sagernes journalnumre */
+function syncRetslister(data, apply=true){
   const added = [], gone = [];
-  let changed = false;
   activeCases().filter(c => !isClosed(c)).forEach(c => {
     const nums = caseNumbers(c);
     if(!nums.pol.size && !nums.ret.size) return;
@@ -933,38 +975,78 @@ function syncRetslister(data){
       const hitR = normRet(m.rettensJnr) && nums.ret.has(normRet(m.rettensJnr)) && courtMatches(c.Ret, m.ret);
       if(!hitP && !hitR) return;
       const id = "RL-" + m.id;
-      if(ignore.has(id) || db.retsmoeder.some(r => r.RetsmoedeID === id && r.SagsID === c.SagsID)) return;
+      if(ignore.has(id) || db.retsmoeder.some(r => r.RetsmoedeID === id && r.SagsID === c.SagsID) || added.some(a => a.c === c && a.id === id)) return;
+      added.push({c, m, id});
+    });
+  });
+  const ids = new Set((data.moder || []).map(m => "RL-" + m.id));
+  const covered = (ret, d) => (data.perioder || []).some(p => p.ret === ret && d >= p.fra && d <= p.til);
+  const back = [];
+  db.retsmoeder.forEach(r => {
+    if(r.Kilde !== "Retsliste") return;
+    const d = String(r.Dato ?? "").slice(0,10);
+    if(ids.has(r.RetsmoedeID)){ if(r.RetslisteStatus) back.push(r); return; }
+    if(d >= today() && covered(r.Ret, d) && (r.RetslisteKilde || "domstol.dk") === (data.kilde || "domstol.dk") && r.RetslisteStatus !== "Ikke på retslisten"){ const c = caseById(r.SagsID); if(c && !isClosed(c)) gone.push({c, r}); }
+  });
+  if(apply){
+    added.forEach(({c, m, id}) => {
       db.retsmoeder.push({RetsmoedeID:id, SagsID:c.SagsID, Dato:m.dato, Starttid:m.start, Ret:m.ret, Sal:String(m.sal || "").replace(/^Retssal\s*/i, ""),
-        Type:meetingType(m), Dommer:m.dommer || "", Kilde:"Retsliste",
+        Type:meetingType(m), Dommer:m.dommer || "", Kilde:"Retsliste", RetslisteKilde:data.kilde || "domstol.dk",
         Noter:["Fra retslisten", m.beskrivelse, m.sagstype, m.slut ? `slut ca. kl. ${m.slut}` : "", m.rettensJnr ? `Rettens j.nr. ${m.rettensJnr}` : ""].filter(Boolean).join(" · "),
         Oprettet:nowIso()});
       if(!c.Ret) c.Ret = m.ret;
       if(!c.RettensSagsnummer && m.rettensJnr) c.RettensSagsnummer = m.rettensJnr;
-      added.push({c, m}); changed = true;
+      c.Opdateret = nowIso();
     });
-  });
-  // Retsmøder fra retslisten, der ikke længere står på en liste, som dækker datoen → aflyst eller flyttet
-  const ids = new Set((data.moder || []).map(m => "RL-" + m.id));
-  const covered = (ret, d) => (data.perioder || []).some(p => p.ret === ret && d >= p.fra && d <= p.til);
-  db.retsmoeder.forEach(r => {
-    if(r.Kilde !== "Retsliste") return;
-    const d = String(r.Dato ?? "").slice(0,10);
-    if(ids.has(r.RetsmoedeID)){ if(r.RetslisteStatus){ r.RetslisteStatus = ""; changed = true; } return; }
-    if(d >= today() && covered(r.Ret, d) && r.RetslisteStatus !== "Ikke på retslisten"){
-      r.RetslisteStatus = "Ikke på retslisten"; changed = true;
-      const c = caseById(r.SagsID); if(c && !isClosed(c)) gone.push({c, r});
-    }
-  });
-  if(!changed) return;
-  setDirty(true); render(); renderDetail();
-  const lines = [
-    ...added.map(({c,m}) => `${c.Titel || "Uden titel"}: ${meetingType(m).toLowerCase()} ${fmtDate(m.dato)}${m.start ? " kl. " + m.start : ""} (${m.ret})`),
-    ...gone.map(({c,r}) => `${c.Titel || "Uden titel"}: retsmødet ${fmtDate(r.Dato)} står ikke længere på retslisten – flyttet eller aflyst?`)
-  ];
-  if(lines.length) showBanner(
-    added.length ? `${added.length} retsmøde${added.length === 1 ? "" : "r"} fra retslisterne er sat ind` : "Ændringer på retslisterne",
-    lines.slice(0,6).join(" · ") + (lines.length > 6 ? ` · og ${lines.length - 6} mere` : ""),
-    "Vis kalender", () => setView("calendar"));
+    gone.forEach(({r}) => r.RetslisteStatus = "Ikke på retslisten");
+    back.forEach(r => r.RetslisteStatus = "");
+    if(added.length || gone.length || back.length){ setDirty(true); render(); renderDetail(); }
+  }
+  return {added, gone};
+}
+
+/* Dialog */
+let rlPending = null;
+function openRl(){
+  if(!workbookLoaded) return;
+  rlPending = null;
+  $("rlModal").hidden = false;
+  $("rlBody").innerHTML = `<p class="sub">Åbn ugens retsliste på domstol.dk eller i journalisternes ekstranet, markér det hele (Ctrl+A / Cmd+A), kopiér og sæt det ind her. Teksten gemmes ikke – kun de retsmøder, der matcher journalnumre i dine sager.</p>
+    ${select("rlRet", "Ret", "Find automatisk", ["Find automatisk", ...RL_COURTS])}
+    <label for="rlText">Retsliste</label><textarea id="rlText" class="rltext" placeholder="Indsæt retslisten her …"></textarea>
+    <div class="actions"><button class="primary" onclick="readRlPaste()">Læs retslisten</button><button class="ghost" onclick="closeRl()">Annullér</button></div>`;
+  $("rlText").focus();
+}
+function closeRl(){ $("rlModal").hidden = true; rlPending = null; }
+function readRlPaste(){
+  const text = $("rlText").value;
+  if(!text.trim()) return $("rlText").focus();
+  const ret = $("rlRet").value === "Find automatisk" ? detectCourt(text) : $("rlRet").value;
+  if(!ret){ alert("Jeg kunne ikke se, hvilken ret listen er fra. Vælg retten i feltet “Ret”."); $("rlRet").focus(); return; }
+  const data = parseRetsliste(text, ret);
+  if(!data.moder.length){ alert("Jeg kunne ikke finde nogen retsmøder i teksten. Har du fået hele retslisten med?"); return; }
+  const {added, gone} = syncRetslister(data, false);
+  rlPending = data;
+  const per = data.perioder[0];
+  const line = s => `<div class="gap"><div>${s}</div></div>`;
+  $("rlBody").innerHTML = `<p><strong>${data.moder.length} retsmøde${data.moder.length === 1 ? "" : "r"}</strong> fundet på ${data.kilde === "ekstranet" ? "ekstranet-listen" : "den offentlige liste"} fra ${esc(ret)}${per ? ` (${esc(fmtDate(per.fra))} – ${esc(fmtDate(per.til))})` : ""}.</p>
+    ${added.length ? `<h3 class="rlh">Sættes ind i dine sager (${added.length})</h3>${added.map(({c,m}) => line(`<strong>${esc(c.Titel || "Uden titel")}</strong><div class="meta">${esc(meetingType(m))} ${esc(fmtDate(m.dato))}${m.start ? " kl. " + esc(m.start) : ""}${m.sal ? " · " + esc(m.sal) : ""}${m.beskrivelse ? " · " + esc(m.beskrivelse) : ""}</div>`)).join("")}` : ""}
+    ${gone.length ? `<h3 class="rlh">Står ikke længere på listen (${gone.length})</h3>${gone.map(({c,r}) => line(`<strong>${esc(c.Titel || "Uden titel")}</strong><div class="meta">${esc(r.Type || "Retsmøde")} ${esc(fmtDate(r.Dato))}${r.Starttid ? " kl. " + esc(r.Starttid) : ""} – flyttet eller aflyst? Det bliver markeret, ikke slettet.</div>`)).join("")}` : ""}
+    ${!added.length && !gone.length ? `<div class="empty">Ingen af retsmøderne matcher journalnumre i dine sager.</div>` : ""}
+    <div class="actions">${added.length || gone.length ? `<button class="primary" onclick="applyRlPaste()">Sæt ind</button>` : `<button class="primary" onclick="closeRl()">OK</button>`}<button class="ghost" onclick="openRl()">Indsæt en anden liste</button></div>`;
+}
+function applyRlPaste(){
+  if(!rlPending) return;
+  const {added, gone} = syncRetslister(rlPending, true);
+  try{ const s = JSON.parse(localStorage.getItem("112_rl_last") || "{}"); s[rlPending.perioder[0]?.ret || "?"] = new Date().toISOString(); localStorage.setItem("112_rl_last", JSON.stringify(s)); }catch(e){}
+  closeRl(); rlStatus();
+  flash(`${added.length} retsmøde${added.length === 1 ? "" : "r"} sat ind${gone.length ? `, ${gone.length} markeret` : ""}`);
+}
+function rlStatus(){
+  const el = $("rlState"); if(!el) return;
+  let s = {}; try{ s = JSON.parse(localStorage.getItem("112_rl_last") || "{}"); }catch(e){}
+  const e = Object.entries(s).sort((a,b) => b[1].localeCompare(a[1]));
+  el.innerHTML = e.length ? "Retslister indsat: " + e.map(([r,t]) => `${esc(r.replace(/^Retten (i|på) /, ""))} ${esc(fmtTime(t))}`).join(", ") : "";
 }
 async function reloadFromDropbox(){
   if(dirty){ await saveWorkbook(); return; }
@@ -1599,7 +1681,7 @@ function calendarHtml(){
   const vt = activeCases().filter(c => !isClosed(c) && ["Ja","Surrogat"].includes(c.Varetaegt))
     .sort((a,b) => String(a.Faengslingsfrist || "9999").localeCompare(String(b.Faengslingsfrist || "9999")));
   return `<div class="split">
-    <div class="panel"><div class="panelhead"><div><h2>Kalender – næste 90 dage</h2><div class="sub">Retsmøder, domsafsigelser, frister og opfølgninger</div></div><button class="small" onclick="downloadIcs()">Eksportér til Outlook (.ics)</button></div>${agendaHtml(agendaItems(90))}</div>
+    <div class="panel"><div class="panelhead"><div><h2>Kalender – næste 90 dage</h2><div class="sub">Retsmøder, domsafsigelser, frister og opfølgninger</div></div><span style="display:flex;gap:6px"><button class="small" onclick="openRl()">Indsæt retsliste</button><button class="small" onclick="downloadIcs()">Eksportér til Outlook (.ics)</button></span></div>${agendaHtml(agendaItems(90))}</div>
     <div class="panel"><h2>Varetægtsfængslede</h2><div class="sub">Ved fængslingsfristen kommer der typisk et nyt retsmøde om forlængelse</div>${vt.length ? vt.map(c => `<div class="gap" onclick="openCase(${jq(c.SagsID)})"><div><strong>${esc(c.Titel||"Uden titel")}</strong><div class="meta">${esc(c.Varetaegt)}${c.Grundlovsforhoer?" · grundlovsforhør "+esc(fmtDate(c.Grundlovsforhoer)):""}${c.Ret?" · "+esc(c.Ret):""}</div></div>${c.Faengslingsfrist ? dlBadge({label:"Frist", days:daysUntil(c.Faengslingsfrist)}) : '<span class="badge red">Ingen frist</span>'}</div>`).join("") : '<div class="empty">Ingen registrerede varetægtsfængslinger.</div>'}</div>
   </div>`;
 }
@@ -1857,7 +1939,10 @@ function init(){
   $("autoSave").checked = autoSave;
   $("autoSave").onchange = e => { autoSave = e.target.checked; localStorage.setItem(LSK.auto, autoSave); if(autoSave && dirty) saveWorkbook({silent:true}); };
   $("bannerClose").onclick = hideBanner;
-  $("newBtn").onclick = newCase;
+  $("newBtn").onclick = newCase; $("rlBtn").onclick = openRl;
+  $("rlModal").addEventListener("click", e => { if(e.target.id === "rlModal") closeRl(); });
+  document.addEventListener("keydown", e => { if(e.key === "Escape" && !$("rlModal").hidden) closeRl(); });
+  rlStatus();
   $("toggleDetailBtn").addEventListener("click", () => toggleDetail());
   $("search").oninput = render; $("sortBy").oninput = render;
   $("selectVisibleBtn").onclick = () => { visibleIds.forEach(id => selected.add(id)); render(); };
@@ -1870,7 +1955,7 @@ function init(){
   setInterval(checkRemote, 60000);
   // Tjek dato-skift ved midnat, så frister og "i dag" passer
   let lastDay = today();
-  setInterval(() => { if(today() !== lastDay){ lastDay = today(); render(); renderDetail(); runRetslister(true); } }, 60000);
+  setInterval(() => { if(today() !== lastDay){ lastDay = today(); render(); renderDetail(); } }, 60000);
   render(); renderDetail();
   boot();
 }

@@ -1,13 +1,9 @@
-# Bygger hjemmesiden og henter de offentlige retslister én gang i døgnet.
-# Siden udgives direkte fra denne kørsel (ikke fra en branch), så gamle retslister
-# aldrig bliver liggende i repoets historik. Kræver: Settings → Pages → Source: "GitHub Actions".
-name: Side og retslister
+# Udgiver hjemmesiden (index.html) på GitHub Pages ved hver ændring på main.
+name: Udgiv side
 
 on:
   push:
     branches: [main]
-  schedule:
-    - cron: "23 4 * * *"   # hver morgen ca. kl. 05.23 (dansk vintertid) / 06.23 (sommertid)
   workflow_dispatch:
 
 permissions:
@@ -24,14 +20,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
       - name: Byg side
         run: mkdir -p _site && cp index.html _site/
-      - name: Hent retslister fra domstol.dk
-        run: node scripts/retslister.mjs _site/retslister.json
-        continue-on-error: true
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
