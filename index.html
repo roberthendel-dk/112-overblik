@@ -239,7 +239,12 @@ details[open] summary{border-bottom:1px solid var(--line)}
 .mhead h2{margin:0;font-size:18px;font-weight:650}
 .modalbox .sub{color:var(--muted);font-size:13px;margin:0 0 4px}
 .rltext{min-height:240px;font-size:12.5px;font-family:ui-monospace,Menlo,Consolas,monospace}
- .aktbox{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:18px;padding:12px 14px;border-radius:10px;background:var(--sunken)}
+ .viewhead{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.viewhead .viewtitle{margin-bottom:12px}
+.namatch{margin-top:10px;font-size:12.5px;line-height:1.6;color:var(--muted);overflow-wrap:anywhere}
+.namatch strong{color:var(--ink)}
+.newcase{color:var(--blue);font-weight:600}
+.aktbox{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:18px;padding:12px 14px;border-radius:10px;background:var(--sunken)}
 .aktbar{display:flex;gap:6px;align-items:center;margin:8px 0}
 .aktlist{max-height:46vh;overflow:auto;border:1px solid var(--line);border-radius:10px}
 .aktrow{display:flex!important;gap:10px;align-items:flex-start;padding:9px 12px;margin:0!important;border-top:1px solid var(--line);cursor:pointer;font-size:13.5px!important;color:var(--ink)!important;font-weight:400!important}
@@ -345,7 +350,7 @@ code{background:var(--sunken);padding:2px 5px;border-radius:4px;font-size:12px;w
     <section id="overview"></section>
 
     <div id="listWrap">
-      <div class="viewtitle" id="viewTitle"></div>
+      <div class="viewhead"><div class="viewtitle" id="viewTitle"></div><div id="viewActions"></div></div>
       <div class="toolbar">
         <button class="small" id="selectVisibleBtn">Vælg viste</button>
         <button class="ghost small" id="clearSelectBtn">Ryd valg</button>
@@ -1153,6 +1158,96 @@ function rlAktDone(how){
   aktSel.clear(); closeRl();
 }
 
+/* ---------- Ny aktindsigt: skriv journalnumre – appen finder selv sagen ---------- */
+const AKT_KINDS = {
+  "Anklageskrift/retsmødebegæring": {doc:"Anklageskrift", one:"anklageskrift/retsmødebegæring i sagen", many:"anklageskrifter/retsmødebegæringer i sagerne", to:"anklager"},
+  "Dom": {doc:"Dom", one:"dommen i sagen", many:"dommene i sagerne", to:"ret"},
+  "Retsbog": {doc:"Retsbog", one:"retsbogen i sagen", many:"retsbøgerne i sagerne", to:"ret"},
+  "Andet": {doc:"Aktindsigt", one:"materialet i sagen", many:"materialet i sagerne", to:"anklager"}
+};
+function parseNumbers(txt){
+  return String(txt || "").split(/[\n,;]+/).map(s => s.trim()).filter(Boolean).map(raw => {
+    const pol = raw.match(/\d{4}\s*-?\s*\d{5}\s*-?\s*\d{5}\s*-?\s*\d{2}/);
+    return {raw, pol: pol ? normPol(pol[0]) : (normPol(raw).length >= 12 && !/\//.test(raw) ? normPol(raw) : ""), ret: normRet(raw)};
+  });
+}
+function caseForNumber(n){
+  return activeCases().find(c => { const x = caseNumbers(c); return (n.pol && x.pol.has(n.pol)) || (n.ret && x.ret.has(n.ret)); });
+}
+const fmtPol = d => d && d.length === 16 ? `${d.slice(0,4)}-${d.slice(4,9)}-${d.slice(9,14)}-${d.slice(14)}` : d;
+function aktDefaultTo(cases, kind){
+  const c = cases.find(Boolean);
+  if(AKT_KINDS[kind].to === "ret") return (c && c.Ret) || "Retten";
+  if(c && c.Anklagemyndighed) return c.Anklagemyndighed;
+  if(c && c.Ret) return aktRecipient(c.Ret);
+  if(c && c.Politikreds) return `Anklagemyndigheden, ${c.Politikreds}`;
+  return "Anklagemyndigheden";
+}
+function openNewAkt(prefill=""){
+  if(!workbookLoaded) return;
+  const s = aktSender();
+  $("rlModal").hidden = false; $("rlTitle").textContent = "Ny aktindsigt";
+  $("rlBody").innerHTML = `<p class="sub">Skriv politiets eller rettens journalnummer – ét pr. linje. Appen finder selv den sag, nummeret hører til, og opretter en ny sag, hvis der ikke er nogen.</p>
+    <div class="row"><div class="field"><label for="naNums">Journalnumre</label><textarea id="naNums" style="min-height:96px" placeholder="1900-71281-00089-25&#10;SS-103915/2026-NAE">${esc(prefill)}</textarea></div>
+      <div>${select("naKind","Aktindsigt i",Object.keys(AKT_KINDS)[0],Object.keys(AKT_KINDS))}<div id="naMatch" class="namatch"></div></div></div>
+    <div class="row">${input("naTo","Sendes til","")}${input("naNavn","Dit navn",s.navn || "")}</div>
+    <div class="row">${input("naMedie","Medie",s.medie || "")}${input("naKontakt","Telefon / mail",s.kontakt || "")}</div>
+    ${input("naSubject","Emne","")}
+    <label for="naBody">Tekst</label><textarea id="naBody" class="rltext" style="min-height:220px"></textarea>
+    <div class="actions"><button class="primary" onclick="newAktDone('copy')">Kopiér tekst og registrér</button><button onclick="newAktDone('mail')">Åbn i mail og registrér</button><button class="ghost" onclick="closeRl()">Annullér</button></div>`;
+  let toTouched = false, bodyTouched = false;
+  $("naTo").addEventListener("input", () => { toTouched = true; regen(); });
+  $("naBody").addEventListener("input", () => bodyTouched = true);
+  const regen = () => {
+    const nums = parseNumbers($("naNums").value), kind = $("naKind").value, k = AKT_KINDS[kind];
+    const cases = nums.map(caseForNumber);
+    $("naMatch").innerHTML = nums.length ? nums.map((n, i) => `<div>${esc(n.raw)} → ${cases[i] ? `<strong>${esc(trunc(cases[i].Titel || "Uden titel", 34))}</strong>` : '<span class="newcase">ny sag oprettes</span>'}</div>`).join("") : '<div class="notice">Matches vises her.</div>';
+    if(!toTouched) $("naTo").value = aktDefaultTo(cases, kind);
+    const one = nums.length <= 1;
+    $("naSubject").value = `Aktindsigt i ${one ? k.one.replace(/ i sagen$/, "") : k.many.replace(/ i sagerne$/, "")}`.replace(/^Aktindsigt i (\w)/, (m, a) => "Aktindsigt i " + a);
+    if(bodyTouched) return;
+    const lines = nums.map((n, i) => { const c = cases[i], nr = n.pol ? fmtPol(n.pol) : n.raw, mt = c && nextCourt(c); return nr + (mt ? ` (retsmøde ${fmtDate(mt.Dato)}${mt.Starttid ? " kl. " + mt.Starttid : ""})` : ""); }).join("\n");
+    const snd = [$("naNavn").value.trim(), $("naMedie").value.trim(), $("naKontakt").value.trim()].filter(Boolean).join("\n");
+    $("naBody").value = `Hej\n\nJeg vil gerne anmode om aktindsigt i ${one ? k.one + " med følgende journalnummer" : k.many + " med følgende journalnumre"}:\n\n${lines || "[journalnummer]"}\n\nPå forhånd tak.\n\nVenlig hilsen\n${snd}`.trim();
+  };
+  ["naNums","naNavn","naMedie","naKontakt"].forEach(id => $(id).addEventListener("input", regen));
+  $("naKind").addEventListener("change", () => { toTouched = false; regen(); });
+  regen();
+  (prefill ? $("naKind") : $("naNums")).focus();
+}
+function newAktDone(how){
+  const nums = parseNumbers($("naNums").value);
+  if(!nums.length){ alert("Skriv mindst ét journalnummer."); $("naNums").focus(); return; }
+  const kind = $("naKind").value, k = AKT_KINDS[kind], to = $("naTo").value.trim();
+  const sender = {navn:$("naNavn").value.trim(), medie:$("naMedie").value.trim(), kontakt:$("naKontakt").value.trim()};
+  try{ localStorage.setItem("112_sender", JSON.stringify(sender)); }catch(e){}
+  const subject = $("naSubject").value, body = $("naBody").value, now = nowIso(), d = today();
+  let created = 0, updated = 0;
+  nums.forEach(n => {
+    let c = caseForNumber(n);
+    if(!c){
+      c = {SagsID:uid("SAG"), Titel:`Aktindsigt ${n.pol ? fmtPol(n.pol) : n.raw}`, Sagstype:"Aktindsigt", Fase:kind === "Dom" ? "Afgjort" : "Tiltalt", Status:"Sendt", Prioritet:"Mellem",
+        PolitietsJournalnummer:n.pol ? fmtPol(n.pol) : "", RettensSagsnummer:!n.pol && n.ret ? n.raw : "", Myndighed:to, Anmodning:`${kind}`, Sendt:d,
+        Slettet:"Nej", SlettetDato:"", Oprettet:now, Opdateret:now};
+      db.sager.unshift(c); created++;
+    } else {
+      if(!c.Sendt || c.Sagstype === "Aktindsigt") c.Sendt = d;
+      if(!c.Myndighed) c.Myndighed = to;
+      if(c.Sagstype === "Aktindsigt" && !isClosed(c)) c.Status = "Sendt";
+      c.Opdateret = now; updated++;
+    }
+    db.dokumenter.push({DokumentID:uid("DOK"), SagsID:c.SagsID, Type:k.doc, Status:"Bestilt", Titel:`${k.doc === "Aktindsigt" ? "Aktindsigt" : k.doc} (anmodet)`, Dato:"",
+      Noter:`Anmodet ${fmtDate(d)} hos ${to}${k.doc === "Anklageskrift" ? " (rpl § 41 f, stk. 2)" : ""}`, Oprettet:now});
+    db.log.push({LogID:uid("LOG"), SagsID:c.SagsID, Dato:d, Type:"Anmodning sendt", Tekst:`Aktindsigt i ${kind.toLowerCase()} hos ${to}`, Oprettet:now});
+  });
+  setDirty(true); render(); renderDetail();
+  const msg = [created ? `${created} ny${created === 1 ? "" : "e"} sag${created === 1 ? "" : "er"}` : "", updated ? `${updated} eksisterende opdateret` : ""].filter(Boolean).join(", ");
+  if(how === "mail"){ location.href = `mailto:?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`; flash(msg); }
+  else if(navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(`${subject}\n\n${body}`).then(() => flash("Teksten er kopieret · " + msg), () => alert("Kunne ikke kopiere – markér teksten manuelt."));
+  else alert("Kopiering understøttes ikke her – markér teksten manuelt.");
+  closeRl();
+}
+
 /* Dialog */
 let rlPending = null;
 function openRl(){
@@ -1721,6 +1816,7 @@ function render(){
     return;
   }
   const data = filteredCases(); visibleIds = data.map(c => c.SagsID);
+  $("viewActions").innerHTML = currentView === "access" ? '<button class="primary small" onclick="openNewAkt()">+ Ny aktindsigt</button>' : "";
   $("viewTitle").textContent = (q ? `Søgning: “${q}” · ` : "") + (q && ["dashboard","calendar"].includes(currentView) ? "alle sager" : viewTitles[currentView]) + ` (${data.length})`;
   $("selectedText").textContent = `${selected.size} markerede`;
   $("deleteSelectedBtn").textContent = currentView === "trash" ? "Slet permanent" : "Flyt til papirkurv";
@@ -1983,7 +2079,8 @@ function formCourtCase(c){ return `
   ${input("d_Straf","Straf / afgørelse",c.Straf)}
   <div class="row">${inputCalc("d_Ankefrist","Ankefrist",c.Ankefrist,"Dom + 14 d.","calcAnkefrist()")}<div>${select("d_Anket","Anket",c.Anket||"Nej",["Nej","Ja – af tiltalte","Ja – af anklagemyndigheden","Ja – begge","Ukendt"])}</div></div>
   <div class="notice">Ankefristen beregnes som et forslag (14 dage, rykket til næste hverdag). Tjek altid fristen i den konkrete sag.</div>`; }
-function formAccess(c){ return `
+function formAccess(c){ const nr = [c.PolitietsJournalnummer, c.RettensSagsnummer].filter(Boolean).join("\n") || rows("journalnumre", c.SagsID).map(j => j.Journalnummer).filter(Boolean).join("\n"); return `
+  <div class="actions" style="margin-top:6px"><button class="small" onclick="openNewAkt(${jq(nr.split("\n")[0] || "")})">+ Ny aktindsigt i denne sag</button></div>
   ${input("d_Myndighed","Myndighed (modtager af anmodning)",c.Myndighed)}
   ${textarea("d_Anmodning","Anmodning / sagstekst",c.Anmodning)}
   <div class="row">${input("d_Sendt","Sendt",c.Sendt,"date")}${inputCalc("d_Frist","Svarfrist",c.Frist,"+7 arb.dage","calcFrist()")}</div>
