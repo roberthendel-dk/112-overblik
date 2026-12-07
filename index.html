@@ -304,6 +304,7 @@ code{background:var(--sunken);padding:2px 5px;border-radius:4px;font-size:12px;w
       <div class="links"><button id="downloadBtn">Download kopi</button><button id="switchBtn">Skift lagring</button><button id="logoutBtn">Log ud af Dropbox</button></div>
       <div class="status" id="fileStatus"></div>
       <div class="status" id="saveState"></div>
+      <div class="status" id="rlState"></div>
     </div>
   </aside>
 
@@ -875,6 +876,95 @@ function restoreOrApply(remote){
     confirm(`Der er ændringer fra ${fmtTime(bk.at)}, som ikke nåede at blive gemt.\n\nVil du gendanne dem? De bliver flettet sammen med den nyeste version af filen.`);
   applyDb(remote);
   if(restore){ db = mergeDb(bk.base, bk.db, remote); setDirty(true); render(); renderDetail(); flash("Dine ikke-gemte ændringer er gendannet"); }
+  runRetslister();
+}
+
+/* ---------- Retslister: retsmøder fra domstol.dk sættes ind via journalnummer ----------
+   Filen retslister.json bygges én gang i døgnet af GitHub Actions (scripts/retslister.mjs). */
+const RL = {data:null, fetchedDay:"", busy:false};
+const normPol = v => String(v ?? "").replace(/\D/g, "");
+const normRet = v => { const m = String(v ?? "").match(/(\d+)\s*\/\s*(\d{4})/); return m ? `${+m[1]}/${m[2]}` : ""; };
+const courtKey = s => (String(s ?? "").toLowerCase().match(/næstved|nykøbing|landsret|[a-zæøå]{4,}/g) || []).filter(w => !["retten","byret"].includes(w));
+function courtMatches(caseRet, listRet){ if(!caseRet) return true; const a = courtKey(caseRet), b = courtKey(listRet); return a.some(w => b.includes(w)); }
+function caseNumbers(c){
+  const pol = new Set(), ret = new Set();
+  const addP = v => { const d = normPol(v); if(d.length >= 12) pol.add(d); };
+  const addR = v => { const r = normRet(v); if(r) ret.add(r); };
+  addP(c.PolitietsJournalnummer); addR(c.RettensSagsnummer);
+  rows("journalnumre", c.SagsID).forEach(j => { if(/rettens|anke/i.test(j.Type || "")) addR(j.Journalnummer); else { addP(j.Journalnummer); addR(j.Journalnummer); } });
+  return {pol, ret};
+}
+function meetingType(m){
+  const d = (m.beskrivelse + " " + m.sagstype).toLowerCase();
+  if(/fristforl/.test(d)) return "Fristforlængelse";
+  if(/grundlov/.test(d)) return "Grundlovsforhør";
+  if(/domsafsigelse|afsigelse af dom/.test(d)) return "Domsafsigelse";
+  if(/hovedforhandling|domsmænd|nævning|bevisanke|udmålingsanke/.test(d)) return "Hovedforhandling";
+  return "Retsmøde";
+}
+async function runRetslister(force=false){
+  if(RL.busy || !workbookLoaded || location.protocol === "file:") return;
+  if(!RL.data || force || RL.fetchedDay !== today()){
+    RL.busy = true;
+    try{
+      const r = await fetch("retslister.json?d=" + today(), {cache:"no-store"});
+      RL.data = r.ok ? await r.json() : null;
+    }catch(e){ RL.data = null; }
+    RL.fetchedDay = today(); RL.busy = false;
+  }
+  rlStatus();
+  if(RL.data) syncRetslister(RL.data);
+}
+function rlStatus(){
+  const el = $("rlState"); if(!el) return;
+  if(!RL.data){ el.innerHTML = ""; return; }
+  const bad = (RL.data.status || []).filter(x => x.fejl);
+  el.innerHTML = `Retslister hentet ${esc(fmtTime(RL.data.genereret))}${bad.length ? `<br><span class="unsaved">${bad.map(x => esc(x.ret)).join(", ")} kunne ikke læses</span>` : ""}`;
+}
+function syncRetslister(data){
+  const added = [], gone = [];
+  let changed = false;
+  activeCases().filter(c => !isClosed(c)).forEach(c => {
+    const nums = caseNumbers(c);
+    if(!nums.pol.size && !nums.ret.size) return;
+    const ignore = new Set(String(c.RetslisteIgnorer || "").split(",").filter(Boolean));
+    (data.moder || []).forEach(m => {
+      const hitP = m.politiJnr && nums.pol.has(normPol(m.politiJnr));
+      const hitR = normRet(m.rettensJnr) && nums.ret.has(normRet(m.rettensJnr)) && courtMatches(c.Ret, m.ret);
+      if(!hitP && !hitR) return;
+      const id = "RL-" + m.id;
+      if(ignore.has(id) || db.retsmoeder.some(r => r.RetsmoedeID === id && r.SagsID === c.SagsID)) return;
+      db.retsmoeder.push({RetsmoedeID:id, SagsID:c.SagsID, Dato:m.dato, Starttid:m.start, Ret:m.ret, Sal:String(m.sal || "").replace(/^Retssal\s*/i, ""),
+        Type:meetingType(m), Dommer:m.dommer || "", Kilde:"Retsliste",
+        Noter:["Fra retslisten", m.beskrivelse, m.sagstype, m.slut ? `slut ca. kl. ${m.slut}` : "", m.rettensJnr ? `Rettens j.nr. ${m.rettensJnr}` : ""].filter(Boolean).join(" · "),
+        Oprettet:nowIso()});
+      if(!c.Ret) c.Ret = m.ret;
+      if(!c.RettensSagsnummer && m.rettensJnr) c.RettensSagsnummer = m.rettensJnr;
+      added.push({c, m}); changed = true;
+    });
+  });
+  // Retsmøder fra retslisten, der ikke længere står på en liste, som dækker datoen → aflyst eller flyttet
+  const ids = new Set((data.moder || []).map(m => "RL-" + m.id));
+  const covered = (ret, d) => (data.perioder || []).some(p => p.ret === ret && d >= p.fra && d <= p.til);
+  db.retsmoeder.forEach(r => {
+    if(r.Kilde !== "Retsliste") return;
+    const d = String(r.Dato ?? "").slice(0,10);
+    if(ids.has(r.RetsmoedeID)){ if(r.RetslisteStatus){ r.RetslisteStatus = ""; changed = true; } return; }
+    if(d >= today() && covered(r.Ret, d) && r.RetslisteStatus !== "Ikke på retslisten"){
+      r.RetslisteStatus = "Ikke på retslisten"; changed = true;
+      const c = caseById(r.SagsID); if(c && !isClosed(c)) gone.push({c, r});
+    }
+  });
+  if(!changed) return;
+  setDirty(true); render(); renderDetail();
+  const lines = [
+    ...added.map(({c,m}) => `${c.Titel || "Uden titel"}: ${meetingType(m).toLowerCase()} ${fmtDate(m.dato)}${m.start ? " kl. " + m.start : ""} (${m.ret})`),
+    ...gone.map(({c,r}) => `${c.Titel || "Uden titel"}: retsmødet ${fmtDate(r.Dato)} står ikke længere på retslisten – flyttet eller aflyst?`)
+  ];
+  if(lines.length) showBanner(
+    added.length ? `${added.length} retsmøde${added.length === 1 ? "" : "r"} fra retslisterne er sat ind` : "Ændringer på retslisterne",
+    lines.slice(0,6).join(" · ") + (lines.length > 6 ? ` · og ${lines.length - 6} mere` : ""),
+    "Vis kalender", () => setView("calendar"));
 }
 async function reloadFromDropbox(){
   if(dirty){ await saveWorkbook(); return; }
@@ -1229,7 +1319,10 @@ function restoreSelected(){
 }
 function toggleSel(id, on){ on ? selected.add(id) : selected.delete(id); $("selectedText").textContent = `${selected.size} markerede`; }
 function removeRow(sheet,key,id){
-  if(!confirm("Fjern denne række fra sagen?")) return;
+  const row = (db[sheet] || []).find(r => r[key] === id);
+  const fromList = sheet === "retsmoeder" && row && row.Kilde === "Retsliste";
+  if(!confirm(fromList ? "Fjern retsmødet? Det bliver ikke sat ind fra retslisten igen." : "Fjern denne række fra sagen?")) return;
+  if(fromList){ const c = caseById(row.SagsID); if(c) c.RetslisteIgnorer = [c.RetslisteIgnorer, id].filter(Boolean).join(","); }
   db[sheet] = db[sheet].filter(r => r[key] !== id);
   if(editing && editing.sheet === sheet && editing.id === id) editing = null;
   if(sheet === "faseforloeb") syncPhase(currentId);
@@ -1684,7 +1777,7 @@ function formArticle(){ return `<div class="row">${select("at","Artikeltype","SN
 function listCourt(){
   const t = today();
   return rows("retsmoeder").slice().sort((a,b) => String(a.Dato).localeCompare(String(b.Dato)))
-    .map(r => `<div class="item"><strong>${esc(r.Dato?fmtDate(r.Dato):"Retsmøde")}${r.Starttid?" kl. "+esc(r.Starttid):""}</strong> <span class="badge ${String(r.Dato)>=t?"blue":""}">${esc(r.Type)}</span><div class="meta">${esc(r.Ret||"")}${r.Sal?" · sal "+esc(r.Sal):""}${r.Dommer?" · dommer "+esc(r.Dommer):""}</div><p>${esc(r.Noter||"")}</p><div class="actions"><button class="ghost small" data-edit="retsmoeder:${esc(r.RetsmoedeID)}" onclick="editRow('retsmoeder',${jq(r.RetsmoedeID)})">Rediger</button><button class="ghost small" onclick="removeRow('retsmoeder','RetsmoedeID',${jq(r.RetsmoedeID)})">Fjern</button></div></div>`).join("") || '<div class="empty">Ingen retsmøder.</div>';
+    .map(r => `<div class="item"><strong>${esc(r.Dato?fmtDate(r.Dato):"Retsmøde")}${r.Starttid?" kl. "+esc(r.Starttid):""}</strong> <span class="badge ${String(r.Dato)>=t?"blue":""}">${esc(r.Type)}</span>${r.Kilde==="Retsliste"?'<span class="badge green">Fra retslisten</span>':""}${r.RetslisteStatus?`<span class="badge red">${esc(r.RetslisteStatus)}</span>`:""}<div class="meta">${esc(r.Ret||"")}${r.Sal?" · sal "+esc(r.Sal):""}${r.Dommer?" · dommer "+esc(r.Dommer):""}</div><p>${esc(r.Noter||"")}</p><div class="actions"><button class="ghost small" data-edit="retsmoeder:${esc(r.RetsmoedeID)}" onclick="editRow('retsmoeder',${jq(r.RetsmoedeID)})">Rediger</button><button class="ghost small" onclick="removeRow('retsmoeder','RetsmoedeID',${jq(r.RetsmoedeID)})">Fjern</button></div></div>`).join("") || '<div class="empty">Ingen retsmøder.</div>';
 }
 function formCourt(){ const c = current(); return `<div class="row">${input("rd","Dato","","date")}${input("rs","Starttid","","time")}</div><div class="row">${input("rr","Ret",c.Ret||"")}${input("rsal","Sal","")}</div><div class="row">${select("rt","Type","Retsmøde",["Grundlovsforhør","Fristforlængelse","Retsmøde","Hovedforhandling","Domsafsigelse","Anke","Andet"])}${input("rdom","Dommer","")}</div>${textarea("rn","Noter","")}<button class="primary small" id="btn_retsmoeder" onclick="submitRow('retsmoeder')">Tilføj retsmøde</button>`; }
 function addCourtFromForm(){
@@ -1777,7 +1870,7 @@ function init(){
   setInterval(checkRemote, 60000);
   // Tjek dato-skift ved midnat, så frister og "i dag" passer
   let lastDay = today();
-  setInterval(() => { if(today() !== lastDay){ lastDay = today(); render(); renderDetail(); } }, 60000);
+  setInterval(() => { if(today() !== lastDay){ lastDay = today(); render(); renderDetail(); runRetslister(true); } }, 60000);
   render(); renderDetail();
   boot();
 }
