@@ -210,6 +210,7 @@ details[open] summary{border-bottom:1px solid var(--line)}
 .item .badge{margin-left:4px}
 .item.editing{border-color:var(--blue);box-shadow:0 0 0 3px rgba(43,89,195,.12)}
 .item .actions{margin-top:6px}
+.rcvform{margin-top:8px;padding-top:4px;border-top:1px solid var(--line)}
 .editnote{margin-top:14px;padding:7px 10px;border-radius:8px;background:var(--blue-soft);color:var(--blue);font-size:12.5px;font-weight:600}
 .actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
 .notice{font-size:12px;color:var(--muted);line-height:1.4;margin-top:8px}
@@ -546,7 +547,9 @@ function gaps(c){
   if(["Tiltalt","Berammet","Hovedforhandling"].includes(c.Fase) && !nextCourt(c)) g.push("Intet kommende retsmøde registreret");
   if(["Ja","Surrogat"].includes(c.Varetaegt) && !c.Faengslingsfrist) g.push("Varetægt uden fængslingsfrist");
   if(c.Fase === "Afgjort" && !c.Ankefrist) g.push("Ankefrist ikke registreret");
-  if(c.Sendt && !c.Frist && c.Sagstype === "Aktindsigt") g.push("Aktindsigt sendt uden frist");
+  if(c.Sendt && !c.Frist && c.Sagstype === "Aktindsigt" && ["Sendt","Afventer svar","Rykker sendt"].includes(c.Status) && !rows("dokumenter", c.SagsID).some(x => AWAITING.includes(x.Status))) g.push("Aktindsigt sendt uden frist");
+  const waiting = rows("dokumenter", c.SagsID).filter(x => AWAITING.includes(x.Status) && x.Status === "Bestilt" && !safeUrl(x.URL));
+  if(waiting.length){ const since = waiting.map(x => String(x.Oprettet || "").slice(0,10)).filter(parseDate).sort()[0]; g.push(`Afventer ${waiting.length === 1 ? String(waiting[0].Type || "dokument").toLowerCase() : "dokumenter"}${since ? ` (bestilt ${fmtDate(since)})` : ""}`); }
   if(["incident","police"].includes(tr)){ const la = daysUntil(lastActivity(c)); if(la !== null && la < -30) g.push(`Intet nyt i ${-la} dage`); }
   if(followUpCase(c)){
     const art = rows("artikler", c.SagsID);
@@ -1128,8 +1131,8 @@ function rlAktDone(how){
         if(!c.Myndighed) c.Myndighed = to;
         c.Opdateret = now; updated++;
       }
-      db.dokumenter.push({DokumentID:uid("DOK"), SagsID:c.SagsID, Type:/grundlov|fristforl/i.test(m.beskrivelse + m.sagstype) ? "Andet" : "Anklageskrift", Status:"Bestilt",
-        Titel:"Anklageskrift/retsmødebegæring (anmodet)", Dato:"", Noter:`Anmodet ${fmtDate(d)} hos ${to} (rpl § 41 f, stk. 2)`, Oprettet:now});
+      db.dokumenter.push({DokumentID:uid("DOK"), SagsID:c.SagsID, Type:/grundlov|fristforl/i.test(m.beskrivelse + m.sagstype) ? "Retsmødebegæring" : "Anklageskrift", Status:"Bestilt",
+        Titel:(/grundlov|fristforl/i.test(m.beskrivelse + m.sagstype) ? "Retsmødebegæring" : "Anklageskrift") + " (anmodet)", Dato:"", Noter:`Anmodet ${fmtDate(d)} hos ${to} (rpl § 41 f, stk. 2)`, Oprettet:now});
       const id = "RL-" + m.id;
       if(!db.retsmoeder.some(r => r.RetsmoedeID === id && r.SagsID === c.SagsID))
         db.retsmoeder.push({RetsmoedeID:id, SagsID:c.SagsID, Dato:m.dato, Starttid:m.start, Ret:m.ret, Sal:String(m.sal || "").replace(/^Retssal\s*/i, ""),
@@ -1859,6 +1862,15 @@ function select(id,label,value,opts){
 function textarea(id,label,value){ return `<div class="field"><label for="${id}">${label}</label><textarea id="${id}">${esc(value ?? "")}</textarea></div>`; }
 function inputCalc(id,label,value,btn,fn){ return `<div class="field"><label for="${id}">${label}</label><div class="inline"><div><input id="${id}" type="date" value="${esc(value ?? "")}"></div><button type="button" class="small" onclick="${fn}">${esc(btn)}</button></div></div>`; }
 
+function akFact(c){
+  const docs = rows("dokumenter", c.SagsID).filter(x => ["Anklageskrift","Retsmødebegæring"].includes(x.Type));
+  if(!docs.length) return null;
+  const withLink = caseDocWithLink(c, "Anklageskrift", c.TiltaleDato) || caseDocWithLink(c, "Retsmødebegæring", "");
+  if(withLink) return [withLink.Type, `<a href="${esc(withLink.URL)}" target="_blank" rel="noopener">Åbn ${esc(withLink.Type.toLowerCase())} ↗</a>`];
+  const w = docs.find(x => AWAITING.includes(x.Status));
+  if(w) return [w.Type, `Bestilt${w.Oprettet ? " " + esc(fmtDate(String(w.Oprettet).slice(0,10))) : ""}<br><a href="javascript:void 0" onclick="openReceive(${jq(w.DokumentID)})">Svar modtaget – indsæt link</a>`];
+  return null;
+}
 function factsHtml(c){
   const nr = nextCourt(c), dl = caseDeadlines(c)[0];
   const lastFollow = rows("log", c.SagsID).filter(l => parseDate(l.Dato)).sort((a,b) => String(b.Dato).localeCompare(String(a.Dato)))[0];
@@ -1869,6 +1881,7 @@ function factsHtml(c){
     dl && ["Næste frist", dlBadge(dl)],
     c.Varetaegt && c.Varetaegt !== "Nej" && ["Varetægt", esc(c.Varetaegt) + (c.Faengslingsfrist ? " til " + esc(fmtDate(c.Faengslingsfrist)) : "")],
     c.Udfald && ["Udfald", esc(c.Udfald) + (c.Straf ? " · " + esc(c.Straf) : "")],
+    akFact(c),
     lastFollow && ["Senest fulgt op", esc(fmtDate(lastFollow.Dato)) + (lastFollow.Tekst ? `<br><span class="meta">${esc(trunc(lastFollow.Tekst,80))}</span>` : "")]
   ].filter(Boolean);
   return f.length ? `<div class="facts">${f.map(([k,v]) => `<div><span class="k">${k}</span>${v}</div>`).join("")}</div>` : "";
@@ -1904,7 +1917,7 @@ function renderDetail(){
     ${section("artikler","Artikler",listArticles()+formArticle(),rows("artikler").length)}
   `;
   bindDetailInputs();
-  if(lastDetailId !== currentId) editing = null;
+  if(lastDetailId !== currentId){ editing = null; if(receivingDoc && !rows("dokumenter").some(x => x.DokumentID === receivingDoc)) receivingDoc = ""; }
   applyEditState();
   box.scrollTop = keep; lastDetailId = currentId;
 }
@@ -2004,8 +2017,53 @@ function listPeople(){ return rows("personer").map(p => `<div class="item"><stro
 function formPerson(){ return `<div class="row">${input("pn","Navn","")}${select("pr","Rolle","Mistænkt",lists.roles)}</div><div class="row">${input("pf","Fødselsdato","","date")}${input("pc","Kontakt","")}</div>${input("pa","Myndighed / kontor","")}${textarea("pno","Noter","")}<button class="primary small" id="btn_personer" onclick="submitRow('personer')">Tilføj person</button>`; }
 function listCharges(){ return rows("forhold").map(f => `<div class="item"><strong>Forhold ${esc(f.ForholdNr)}</strong> <span class="badge blue">${esc(f.Status)}</span><div class="meta">${esc(f.Lovgrundlag||"")}${f.DatoPeriode?" · "+esc(f.DatoPeriode):""}</div><p>${esc(f.Beskrivelse||"")}</p><button class="ghost small" data-edit="forhold:${esc(f.ForholdID)}" onclick="editRow('forhold',${jq(f.ForholdID)})">Rediger</button><button class="ghost small" onclick="removeRow('forhold','ForholdID',${jq(f.ForholdID)})">Fjern</button></div>`).join("") || '<div class="empty">Ingen forhold.</div>'; }
 function formCharge(){ return `<div class="row">${input("fn","Forhold nr.","")}${select("fs","Status","Rejst i anklageskrift",["Rejst i anklageskrift","Sigtet for","Efterforskes","Frafaldet","Domfældt","Frifundet","Ukendt"])}</div><div class="row">${input("fl","Lovgrundlag","")}${input("fd","Dato / periode","")}</div>${textarea("fb","Beskrivelse","")}${textarea("fno","Noter","")}<button class="primary small" id="btn_forhold" onclick="submitRow('forhold')">Tilføj forhold</button>`; }
-function listDocuments(){ return rows("dokumenter").map(d => `<div class="item"><strong>${esc(d.Titel||d.Filnavn||"Dokument")}</strong> <span class="badge blue">${esc(d.Type)}</span><div class="meta">${esc(d.Status||"")}${d.Dato?" · "+esc(fmtDate(d.Dato)):""}</div>${safeUrl(d.URL)?`<p><a href="${esc(d.URL)}" target="_blank" rel="noopener">🔗 Link til dokument</a></p>`:""}<p>${esc(d.Noter||"")}</p><div class="actions"><button class="ghost small" data-edit="dokumenter:${esc(d.DokumentID)}" onclick="editRow('dokumenter',${jq(d.DokumentID)})">Rediger</button><button class="ghost small" onclick="removeRow('dokumenter','DokumentID',${jq(d.DokumentID)})">Fjern</button></div></div>`).join("") || '<div class="empty">Ingen dokumenter.</div>'; }
-function formDocument(){ return `<div class="row">${select("dt","Dokumenttype","Aktindsigt",["Aktindsigt","Døgnrapport","Pressemeddelelse","Anklageskrift","Retsbog","Retsliste","Dom","Billede","Mail","Andet"])}${select("ds","Status","Mangler",["Mangler","Bestilt","Modtaget","Gennemgået","Brugt i artikel","Afvist"])}</div>${input("dti","Titel","")}<div class="row">${input("df","Filnavn","")}${input("dd","Dato","","date")}</div>${input("du","OneDrive/SharePoint-link","")}${textarea("dn","Noter","")}<button class="primary small" id="btn_dokumenter" onclick="submitRow('dokumenter')">Tilføj dokument</button>`; }
+let receivingDoc = "";   // dokument, hvor "svar modtaget"-formularen er åben
+const AWAITING = ["Bestilt","Mangler"];
+function listDocuments(){ return rows("dokumenter").map(d => {
+  const open = receivingDoc === d.DokumentID;
+  const awaiting = AWAITING.includes(d.Status) && !safeUrl(d.URL);
+  return `<div class="item ${open ? "editing" : ""}" id="doc_${esc(d.DokumentID)}"><strong>${esc(d.Titel||d.Filnavn||"Dokument")}</strong> <span class="badge blue">${esc(d.Type)}</span>${awaiting ? '<span class="badge yellow">Afventer svar</span>' : ""}<div class="meta">${esc(d.Status||"")}${d.Dato?" · "+esc(fmtDate(d.Dato)):""}</div>${safeUrl(d.URL)?`<p><a href="${esc(d.URL)}" target="_blank" rel="noopener">🔗 Åbn ${esc((d.Type || "dokument").toLowerCase())} ↗</a></p>`:""}<p>${esc(d.Noter||"")}</p>
+  ${open ? `<div class="rcvform">${input("rcvUrl","Link til dokumentet (OneDrive/SharePoint)",d.URL || "","url",'placeholder="https://…"')}${input("rcvDato", d.Type === "Anklageskrift" ? "Anklageskriftets dato" : "Dokumentets dato", d.Dato || "", "date")}<div class="actions"><button class="primary small" onclick="saveReceived(${jq(d.DokumentID)})">Gem</button><button class="ghost small" onclick="receivingDoc='';renderDetail()">Annullér</button></div></div>`
+    : `<div class="actions">${awaiting ? `<button class="primary small" onclick="openReceive(${jq(d.DokumentID)})">Svar modtaget – indsæt link</button>` : safeUrl(d.URL) ? "" : `<button class="ghost small" onclick="openReceive(${jq(d.DokumentID)})">Indsæt link</button>`}<button class="ghost small" data-edit="dokumenter:${esc(d.DokumentID)}" onclick="editRow('dokumenter',${jq(d.DokumentID)})">Rediger</button><button class="ghost small" onclick="removeRow('dokumenter','DokumentID',${jq(d.DokumentID)})">Fjern</button></div>`}</div>`;
+}).join("") || '<div class="empty">Ingen dokumenter.</div>'; }
+function openReceive(id){
+  receivingDoc = id; editing = null;
+  openSections.add("dokumenter"); saveOpenSections(); renderDetail();
+  const el = $("rcvUrl"); if(el){ el.closest(".item").scrollIntoView({block:"center", behavior:"smooth"}); el.focus({preventScroll:true}); }
+}
+function saveReceived(id){
+  const d = db.dokumenter.find(x => x.DokumentID === id); if(!d) return;
+  let url = $("rcvUrl").value.trim(); const dato = $("rcvDato").value;
+  if(url && !/^https?:\/\//i.test(url)){
+    if(/^[\w.-]+\.[a-z]{2,}\//i.test(url)) url = "https://" + url;
+    else { alert("Linket skal være en webadresse, fx et OneDrive- eller SharePoint-link, der starter med https://"); $("rcvUrl").focus(); return; }
+  }
+  const c = caseById(d.SagsID), now = nowIso(), wasAwaiting = AWAITING.includes(d.Status);
+  d.URL = url; if(dato) d.Dato = dato;
+  if(url || dato){ d.Status = "Modtaget"; }
+  if(/\(anmodet\)/.test(d.Titel || "")) d.Titel = String(d.Titel).replace(/\s*\(anmodet\)/, "").replace(/^Anklageskrift\/retsmødebegæring$/, d.Type || "Dokument");
+  if(wasAwaiting) d.Noter = [d.Noter, `Svar modtaget ${fmtDate(today())}`].filter(Boolean).join(" · ");
+  d.Opdateret = now;
+  if(c){
+    if(wasAwaiting){
+      db.log.push({LogID:uid("LOG"), SagsID:c.SagsID, Dato:today(), Type:"Svar modtaget", Tekst:`${d.Type || "Dokument"} modtaget`, Oprettet:now});
+      const stillWaiting = rows("dokumenter", c.SagsID).some(x => x !== d && AWAITING.includes(x.Status) && !safeUrl(x.URL));
+      if(!stillWaiting && ["Sendt","Afventer svar","Rykker sendt","Klaget"].includes(c.Status)){ c.Status = "Aktiv"; c.Frist = ""; }
+    }
+    if(d.Type === "Anklageskrift" && parseDate(dato) && !parseDate(c.TiltaleDato)){
+      c.TiltaleDato = dato; syncPhaseFromField(c, "TiltaleDato");
+      // Der er rejst tiltale → sagen er mindst i fasen Tiltalt
+      if(lists.stages.indexOf(c.Fase) < lists.stages.indexOf("Tiltalt")){
+        db.faseforloeb.push({FaseID:uid("FASE"), SagsID:c.SagsID, Fase:"Tiltalt", Dato:dato, Note:"Anklageskrift modtaget", Oprettet:now});
+        syncPhase(c.SagsID);
+      }
+    }
+    c.Opdateret = now;
+  }
+  receivingDoc = ""; setDirty(true); render(); renderDetail();
+  flash(url ? "Linket er gemt" : "Dokumentet er markeret som modtaget");
+}
+function formDocument(){ return `<div class="row">${select("dt","Dokumenttype","Aktindsigt",["Aktindsigt","Døgnrapport","Pressemeddelelse","Anklageskrift","Retsmødebegæring","Retsbog","Retsliste","Dom","Billede","Mail","Andet"])}${select("ds","Status","Mangler",["Mangler","Bestilt","Modtaget","Gennemgået","Brugt i artikel","Afvist"])}</div>${input("dti","Titel","")}<div class="row">${input("df","Filnavn","")}${input("dd","Dato","","date")}</div>${input("du","OneDrive/SharePoint-link","")}${textarea("dn","Noter","")}<button class="primary small" id="btn_dokumenter" onclick="submitRow('dokumenter')">Tilføj dokument</button>`; }
 function listArticles(){ return rows("artikler").map(a => `<div class="item"><strong>${esc(a.Titel||"Artikel")}</strong> <span class="badge blue">${esc(a.Type)}</span><div class="meta">${esc(a.Medie||"")}${a.Publiceringsdato?" · "+esc(fmtDate(a.Publiceringsdato)):""}</div>${safeUrl(a.URL)?`<p><a href="${esc(a.URL)}" target="_blank" rel="noopener">📰 Åbn artikel</a></p>`:""}<p>${esc(a.Noter||"")}</p><div class="actions"><button class="ghost small" data-edit="artikler:${esc(a.ArtikelID)}" onclick="editRow('artikler',${jq(a.ArtikelID)})">Rediger</button><button class="ghost small" onclick="removeRow('artikler','ArtikelID',${jq(a.ArtikelID)})">Fjern</button></div></div>`).join("") || '<div class="empty">Ingen artikler.</div>'; }
 function formArticle(){ return `<div class="row">${select("at","Artikeltype","SN",["SN","Eksternt medie"])}${input("am","Medie / sektion","")}</div>${input("ati","Rubrik / titel","")}${input("au","URL","")}<div class="row">${input("ad","Publiceringsdato","","date")}${select("as","Status","Publiceret",["Publiceret","Udkast","Opfølgning","Baggrund","Andet"])}</div>${textarea("an","Noter","")}<button class="primary small" id="btn_artikler" onclick="submitRow('artikler')">Tilføj artikel</button>`; }
 function listCourt(){
