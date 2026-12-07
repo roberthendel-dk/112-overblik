@@ -97,7 +97,11 @@ export function parseLandsret(text, court){
 
 async function get(url){
   const r = await fetch(url, { headers: { "User-Agent": UA, "Accept": "text/html,*/*" } });
-  if(!r.ok) throw new Error(`${r.status} ${url}`);
+  if(!r.ok){
+    const h = ["server","via","x-azure-ref","cf-ray","x-cache"].map(k => r.headers.get(k) ? `${k}=${r.headers.get(k).slice(0,40)}` : "").filter(Boolean).join(" ");
+    const body = (await r.text()).replace(/<[^>]+>/g," ").replace(/\s+/g," ").slice(0,160);
+    throw new Error(`${r.status} ${url} [${h}] ${body}`);
+  }
   return { type: r.headers.get("content-type") || "", body: await r.text() };
 }
 function listLinks(html, court){
