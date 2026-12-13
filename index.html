@@ -282,6 +282,10 @@ code{background:var(--sunken);padding:2px 5px;border-radius:4px;font-size:12px;w
 .pitem .ico{width:16px;height:12px;border-radius:2px;background:#cdbb8e;flex:none}
 .pitem.file .ico{height:16px;width:13px;background:#1d6f42;border-radius:2px}
 .pitem.up{color:var(--muted)}
+.pathrow{display:flex;gap:8px}
+.pathrow input{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px}
+.curdb{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:14px;padding:10px 12px;border-radius:10px;background:var(--sunken);font-size:13px;overflow-wrap:anywhere}
+.curdb .k{display:block;font-size:11.5px;color:var(--muted);font-weight:600}
 .pempty{padding:16px;text-align:center;color:var(--muted);font-size:13px}
 .gactions{display:flex;gap:8px;margin-top:14px;justify-content:space-between}
 .spinner{width:26px;height:26px;border:3px solid var(--line);border-top-color:var(--ink);border-radius:50%;animation:spin .8s linear infinite;margin:6px auto 14px}
@@ -327,7 +331,7 @@ code{background:var(--sunken);padding:2px 5px;border-radius:4px;font-size:12px;w
       <button id="saveBtn" class="primary">Gem nu</button>
       <label class="autos" id="autoWrap"><input type="checkbox" id="autoSave"> Gem automatisk</label>
       <button id="reloadBtn">Hent nyeste version</button>
-      <button id="pickBtn">Skift fil</button>
+      <button id="pickBtn">Skift fil eller filsti</button>
       <div class="links"><button id="downloadBtn">Download kopi</button><button id="switchBtn">Skift lagring</button><button id="logoutBtn">Log ud af Dropbox</button></div>
       <div class="status" id="fileStatus"></div>
       <div class="status" id="saveState"></div>
@@ -842,15 +846,15 @@ function applyModeUi(){
   $("saveBtn").textContent = direct ? "Gem nu" : "Download opdateret fil";
   $("autoWrap").style.display = direct ? "" : "none";
   $("reloadBtn").style.display = direct ? "" : "none";
-  $("pickBtn").textContent = loc ? "Åbn anden fil" : "Skift fil";
+  $("pickBtn").textContent = loc ? "Åbn anden fil" : "Skift fil eller filsti";
   $("logoutBtn").style.display = loc ? "none" : "";
 }
 
-async function showPicker(path=""){
+async function showPicker(path="", msg=""){
   showGate("loading", "Henter mapper fra Dropbox …");
   let res;
   try{ res = await rpc("files/list_folder", {path}); }
-  catch(e){ if(e.auth) return showGate("login", "Log ind igen."); if(path) return showPicker(""); return showGate("error", e.message); }
+  catch(e){ if(e.auth) return showGate("login", "Log ind igen."); if(path) return showPicker("", `Mappen “${path}” findes ikke i din Dropbox.`); return showGate("error", e.message); }
   let entries = res.entries;
   while(res.has_more){ res = await rpc("files/list_folder/continue", {cursor:res.cursor}); entries = entries.concat(res.entries); }
   const byName = (a,b) => a.name.localeCompare(b.name, "da");
@@ -859,6 +863,10 @@ async function showPicker(path=""){
   const parts = path.split("/").filter(Boolean);
   const crumbs = [`<a onclick="showPicker('')">Dropbox</a>`, ...parts.map((p,i) => `<a onclick="showPicker(${jq("/" + parts.slice(0,i+1).join("/"))})">${esc(p)}</a>`)].join(" / ");
   $("gateBody").innerHTML = `<h2>Vælg databasen</h2><p>Find Excel-filen med 112-sagerne i din Dropbox – eller opret en ny.</p>
+    ${msg ? `<div class="gerr">${esc(msg)}</div>` : ""}
+    <label for="pathIn">Filsti i Dropbox</label>
+    <div class="pathrow"><input id="pathIn" value="${esc(workbookLoaded && storage === "dropbox" ? dbx.path : path)}" placeholder="/Mappe/112-overblik database.xlsx" autocomplete="off" spellcheck="false"><button onclick="goPath()">Åbn</button></div>
+    <p class="gnote" style="margin:6px 0 14px!important">Skriv eller indsæt stien til en mappe eller Excel-fil – du kan også indsætte et link fra dropbox.com. Eller klik dig frem nedenfor.</p>
     <div class="crumb">${crumbs}</div>
     <div class="plist">
       ${path ? `<div class="pitem up" onclick="showPicker(${jq(dirOf(path))})"><span class="nm">↑ Op</span></div>` : ""}
@@ -866,7 +874,66 @@ async function showPicker(path=""){
       ${files.map(f => `<div class="pitem file" onclick="openFromPicker(${jq(f.path_display)})"><i class="ico"></i><span class="nm">${esc(f.name)}</span><span class="when">${esc(fmtTime(f.server_modified))}</span></div>`).join("")}
       ${!folders.length && !files.length ? '<div class="pempty">Ingen mapper eller Excel-filer her.</div>' : ""}
     </div>
+    ${workbookLoaded && storage === "dropbox" ? `<div class="curdb"><div><span class="k">Nuværende database</span>${esc(dbx.path)}</div><button class="small" onclick="moveDatabase()">Flyt eller omdøb</button></div>` : ""}
     <div class="gactions">${workbookLoaded ? '<button class="ghost" onclick="hideGate()">Annullér</button>' : '<button class="ghost" onclick="chooseStorage()">← Tilbage</button>'}<button onclick="createDatabase(${jq(path)})">Opret ny database her</button></div>`;
+  const pin = $("pathIn"); pin.addEventListener("keydown", e => { if(e.key === "Enter") goPath(); });
+}
+/* Filsti skrevet eller indsat – også links fra dropbox.com/home/… */
+function normDbxPath(v){
+  let s = String(v || "").trim();
+  if(/^https?:\/\//i.test(s)){
+    try{
+      const u = new URL(s);
+      if(/dropbox\.com$/i.test(u.hostname) && u.pathname.startsWith("/home")){
+        s = decodeURIComponent(u.pathname.replace(/^\/home/, "")) || "/";
+        const pv = u.searchParams.get("preview"); if(pv) s = s.replace(/\/$/, "") + "/" + pv;
+      } else return null;   // delte links (dropbox.com/s/…, /scl/…) peger ikke på en sti
+    }catch(e){ return null; }
+  }
+  s = s.replace(/\\/g, "/").replace(/\/+/g, "/");
+  if(!s.startsWith("/")) s = "/" + s;
+  if(s.length > 1) s = s.replace(/\/$/, "");
+  return s === "/" ? "" : s;
+}
+async function goPath(){
+  const raw = $("pathIn").value, path = normDbxPath(raw);
+  if(path === null) return showPicker("", "Det link peger ikke på en sti. Brug et link fra din egen Dropbox (dropbox.com/home/…) eller skriv stien, fx /Arbejde/112/database.xlsx.");
+  if(!path) return showPicker("");
+  showGate("loading", "Finder " + path + " …");
+  try{
+    const m = await rpc("files/get_metadata", {path});
+    if(m[".tag"] === "folder") return showPicker(m.path_display);
+    if(!/\.xlsx$/i.test(m.name || "")) return showPicker(dirOf(m.path_display), `“${m.name}” er ikke en Excel-fil (.xlsx).`);
+    return openFromPicker(m.path_display);
+  }catch(e){
+    if(e.auth) return showGate("login", "Log ind igen.");
+    const parent = dirOf(path);
+    return showPicker(parent, e.summary && e.summary.includes("not_found") ? `“${path}” findes ikke i din Dropbox.` : e.message);
+  }
+}
+async function moveDatabase(){
+  const cur = dbx.path;
+  let to = prompt("Ny filsti for databasen i Dropbox.\n\nFilen flyttes/omdøbes i Dropbox. Kolleger, der bruger den, skal vælge filen igen bagefter.", cur);
+  if(to === null) return;
+  to = normDbxPath(to);
+  if(!to){ alert("Skriv en filsti, fx /Arbejde/112/112-overblik database.xlsx"); return; }
+  if(!/\.xlsx$/i.test(to)) to += ".xlsx";
+  if(to.toLowerCase() === cur.toLowerCase() && to === cur) return;
+  try{
+    if(dirty){ await saveWorkbook({silent:true}); if(dirty){ alert("Gem dine ændringer først – flytningen er ikke udført."); return; } }
+    showGate("loading", "Flytter databasen …");
+    const res = await rpc("files/move_v2", {from_path:cur, to_path:to, autorename:false});
+    const md = res.metadata || {};
+    dbx.path = md.path_display || to; if(md.rev) dbx.rev = md.rev;
+    localStorage.setItem(LSK.path, dbx.path);
+    updateFileStatus(); hideGate();
+    flash("Databasen ligger nu i " + dbx.path);
+  }catch(e){
+    if(e.auth) return showGate("login", "Log ind igen.");
+    const s = e.summary || "";
+    const msg = s.includes("to/conflict") ? "Der ligger allerede en fil med det navn." : s.includes("not_found") ? "Mappen findes ikke – opret den i Dropbox først." : s.includes("malformed_path") ? "Filstien er ugyldig." : e.message;
+    showPicker(dirOf(cur), "Kunne ikke flytte databasen: " + msg);
+  }
 }
 async function openFromPicker(path){
   if(workbookLoaded && dirty && path.toLowerCase() !== dbx.path.toLowerCase()){
