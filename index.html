@@ -332,7 +332,7 @@ code{background:var(--sunken);padding:2px 5px;border-radius:4px;font-size:12px;w
       <label class="autos" id="autoWrap"><input type="checkbox" id="autoSave"> Gem automatisk</label>
       <button id="reloadBtn">Hent nyeste version</button>
       <button id="pickBtn">Skift fil eller filsti</button>
-      <div class="links"><button id="downloadBtn">Download kopi</button><button id="switchBtn">Skift lagring</button><button id="logoutBtn">Log ud af Dropbox</button></div>
+      <div class="links"><button id="downloadBtn">Download kopi</button><button id="switchBtn">Skift lagring</button><button id="logoutBtn">Log ud af Dropbox</button><button id="appKeyBtn">Skift Dropbox-app</button></div>
       <div class="status" id="fileStatus"></div>
       <div class="status" id="saveState"></div>
       <div class="status" id="rlState"></div>
@@ -715,7 +715,7 @@ function showGate(state, msg="", extra=""){
   document.body.classList.add("locked"); $("gate").style.display = "flex";
   const err = msg ? `<div class="gerr">${esc(msg)}</div>` : "";
   const html = {
-    setup: `<h2>Forbind til Dropbox</h2><p>Indsæt App key fra din Dropbox-app (Dropbox App Console → din app → Settings).</p>${err}<input id="gKey" placeholder="App key" autocomplete="off"><div class="gactions"><button class="ghost" onclick="chooseStorage()">← Tilbage</button><button class="primary" onclick="saveAppKey()">Fortsæt</button></div><p class="gnote">Under “Redirect URIs” i Dropbox skal denne adresse stå:<br><code>${esc(REDIRECT_URI)}</code></p>`,
+    setup: `<h2>Forbind til Dropbox</h2><p>Indsæt App key fra din Dropbox-app (Dropbox App Console → din app → Settings). Appen skal være oprettet med adgangen <strong>Full Dropbox</strong> – med “App folder” kan den kun se sin egen mappe under Apps.</p>${err}<input id="gKey" placeholder="App key" autocomplete="off" value="${esc(appKey())}"><div class="gactions"><button class="ghost" onclick="chooseStorage()">← Tilbage</button><button class="primary" onclick="saveAppKey()">Fortsæt</button></div><p class="gnote">Under “Redirect URIs” i Dropbox skal denne adresse stå:<br><code>${esc(REDIRECT_URI)}</code></p>`,
     login: `<h2>Hvor ligger databasen?</h2><p>Log ind med den Dropbox-konto, der har adgang til 112-databasen – eller arbejd i en Excel-fil på din computer.</p>${err}<button class="primary big" onclick="startDropbox()">Log ind med Dropbox</button><div class="gor">eller</div><button class="big" onclick="showLocalGate()">Brug en lokal Excel-fil</button>`,
     local: `<h2>Lokal Excel-fil</h2><p>Vælg Excel-databasen på din computer, fx i en OneDrive-mappe.</p>${err}<div class="stack">${extra ? `<button class="primary big" onclick="reopenLocal()">Åbn ${esc(extra)}</button><button class="big" onclick="openLocal()">Vælg en anden fil …</button>` : `<button class="primary big" onclick="openLocal()">Vælg Excel-fil …</button>`}</div><div class="gactions"><button class="ghost" onclick="chooseStorage()">← Tilbage</button><button class="ghost" onclick="createLocal()">Opret ny database</button></div>${fsOK ? "" : '<p class="gnote">Din browser (fx Safari eller Firefox) kan ikke gemme direkte i filen. “Gem” henter i stedet en opdateret kopi ned, som du selv skal lægge i stedet for den gamle. Brug Chrome eller Edge for at gemme direkte.</p>'}`,
     loading: `<div class="center"><div class="spinner"></div><p>${esc(msg || "Henter …")}</p></div>`,
@@ -725,7 +725,18 @@ function showGate(state, msg="", extra=""){
   if(state === "setup") $("gKey").focus();
 }
 function hideGate(){ $("gate").style.display = "none"; document.body.classList.remove("locked"); }
-function saveAppKey(){ const k = $("gKey").value.trim(); if(!k) return; localStorage.setItem(LSK.key, k); dbxLogin(); }
+function saveAppKey(){
+  const k = $("gKey").value.trim(); if(!k) return;
+  if(k !== appKey()){
+    // Ny Dropbox-app: gamle login og sti gælder ikke længere
+    saveToken(null); dbx.path = ""; localStorage.removeItem(LSK.path);
+  }
+  localStorage.setItem(LSK.key, k); dbxLogin();
+}
+function changeAppKey(){
+  if(dirty && !confirm("Du har ændringer, der ikke er gemt. Skift Dropbox-app alligevel?")) return;
+  showGate("setup");
+}
 function setStorage(v){ storage = v; v ? localStorage.setItem("112_storage", v) : localStorage.removeItem("112_storage"); }
 function startDropbox(){ setStorage("dropbox"); if(!appKey()) return showGate("setup"); if(dbx.token) return boot(); dbxLogin(); }
 function chooseStorage(){
@@ -847,7 +858,7 @@ function applyModeUi(){
   $("autoWrap").style.display = direct ? "" : "none";
   $("reloadBtn").style.display = direct ? "" : "none";
   $("pickBtn").textContent = loc ? "Åbn anden fil" : "Skift fil eller filsti";
-  $("logoutBtn").style.display = loc ? "none" : "";
+  $("logoutBtn").style.display = loc ? "none" : ""; $("appKeyBtn").style.display = loc ? "none" : "";
 }
 
 async function showPicker(path="", msg=""){
@@ -875,7 +886,8 @@ async function showPicker(path="", msg=""){
       ${!folders.length && !files.length ? '<div class="pempty">Ingen mapper eller Excel-filer her.</div>' : ""}
     </div>
     ${workbookLoaded && storage === "dropbox" ? `<div class="curdb"><div><span class="k">Nuværende database</span>${esc(dbx.path)}</div><button class="small" onclick="moveDatabase()">Flyt eller omdøb</button></div>` : ""}
-    <div class="gactions">${workbookLoaded ? '<button class="ghost" onclick="hideGate()">Annullér</button>' : '<button class="ghost" onclick="chooseStorage()">← Tilbage</button>'}<button onclick="createDatabase(${jq(path)})">Opret ny database her</button></div>`;
+    <div class="gactions">${workbookLoaded ? '<button class="ghost" onclick="hideGate()">Annullér</button>' : '<button class="ghost" onclick="chooseStorage()">← Tilbage</button>'}<button onclick="createDatabase(${jq(path)})">Opret ny database her</button></div>
+    <p class="gnote">Kan du kun se appens egen mappe? Så er Dropbox-appen oprettet med “App folder”. <a href="javascript:void 0" onclick="changeAppKey()">Skift Dropbox-app (App key)</a></p>`;
   const pin = $("pathIn"); pin.addEventListener("keydown", e => { if(e.key === "Enter") goPath(); });
 }
 /* Filsti skrevet eller indsat – også links fra dropbox.com/home/… */
@@ -908,7 +920,7 @@ async function goPath(){
   }catch(e){
     if(e.auth) return showGate("login", "Log ind igen.");
     const parent = dirOf(path);
-    return showPicker(parent, e.summary && e.summary.includes("not_found") ? `“${path}” findes ikke i din Dropbox.` : e.message);
+    return showPicker(parent, e.summary && e.summary.includes("not_found") ? `“${path}” findes ikke – eller Dropbox-appen kan ikke se den. Er appen oprettet med “App folder”, kan den kun se sin egen mappe under Apps; så skal du bruge en app med “Full Dropbox”.` : e.message);
   }
 }
 async function moveDatabase(){
@@ -2313,7 +2325,7 @@ function init(){
   document.querySelectorAll(".nav button").forEach(b => b.onclick = () => setView(b.dataset.view));
   $("saveBtn").onclick = () => saveWorkbook(); $("reloadBtn").onclick = reloadFromDropbox;
   $("pickBtn").onclick = () => storage === "local" ? openLocal() : showPicker(dirOf(dbx.path));
-  $("switchBtn").onclick = chooseStorage; $("localFileInput").onchange = importLocal; $("downloadBtn").onclick = downloadWorkbook; $("logoutBtn").onclick = dbxLogout;
+  $("switchBtn").onclick = chooseStorage; $("appKeyBtn").onclick = changeAppKey; $("localFileInput").onchange = importLocal; $("downloadBtn").onclick = downloadWorkbook; $("logoutBtn").onclick = dbxLogout;
   $("autoSave").checked = autoSave;
   $("autoSave").onchange = e => { autoSave = e.target.checked; localStorage.setItem(LSK.auto, autoSave); if(autoSave && dirty) saveWorkbook({silent:true}); };
   $("bannerClose").onclick = hideBanner;
